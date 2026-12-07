@@ -39,6 +39,7 @@ const Timesheet = (() => {
   let _teamPersonTab     = 'week'       // 'week' | 'history' | 'monthly'
   let _teamPersonWeek    = null         // Date (Monday) for person week view
   let _teamPersonEntries = []           // entries for person drill-down
+  let _teamSelectedIds   = new Set()    // entry ids checked for bulk approve/reject (All Submissions view)
   // Insights tab
   let _insightsCharts    = []
   let _insightsPersonMonth = null   // Date: first day of selected month for person insights
@@ -1663,6 +1664,7 @@ const Timesheet = (() => {
   async function _fetchTeamWeek() {
     const label = document.getElementById('ts-team-week-label')
     if (label) label.textContent = _weekLabel(_teamWeek)
+    _teamSelectedIds.clear()
 
     const mainPanel = document.getElementById('ts-team-main-panel')
     if (mainPanel) mainPanel.innerHTML = '<p class="loading-text">Loading team submissions…</p>'
@@ -1784,6 +1786,15 @@ const Timesheet = (() => {
     const drafts    = _teamEntries.filter(e => e.status === 'draft').length
     const totalHrs  = _teamEntries.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
 
+    // Entries this manager/HR is actually allowed to act on — the same gate
+    // the per-row Approve/Reject buttons use, so bulk selection can never
+    // reach a row (e.g. the viewer's own entry) the single-entry flow blocks.
+    const allPendingIds = _teamEntries
+      .filter(e => e.status === 'submitted' && _canApproveEmployee(e.employee_id))
+      .map(e => e.id)
+    // Drop any stale selection left over from a previous week/filter.
+    _teamSelectedIds.forEach(id => { if (!allPendingIds.includes(id)) _teamSelectedIds.delete(id) })
+
     const statCards = _p.can_approve ? `
         <div class="stat-card">
           <div class="stat-label">Awaiting Review</div>
@@ -1826,6 +1837,20 @@ const Timesheet = (() => {
         ${statCards}
       </div>
 
+      ${allPendingIds.length ? `
+        <div class="section-card mb-3" id="ts-bulk-bar" style="padding:10px 14px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer;">
+            <input type="checkbox" id="ts-select-all-pending" style="width:15px;height:15px;cursor:pointer;" ${_teamSelectedIds.size === allPendingIds.length ? 'checked' : ''}>
+            Select all pending (${allPendingIds.length})
+          </label>
+          <span id="ts-bulk-count" style="font-size:12px;color:var(--text-muted);">${_teamSelectedIds.size} selected</span>
+          <div style="margin-left:auto;display:flex;gap:8px;">
+            <button class="btn btn--sm btn--secondary" id="ts-bulk-approve" ${_teamSelectedIds.size ? '' : 'disabled'}>Approve Selected</button>
+            <button class="btn btn--sm btn--danger" id="ts-bulk-reject" ${_teamSelectedIds.size ? '' : 'disabled'}>Reject Selected</button>
+          </div>
+        </div>
+      ` : ''}
+
       ${!groups.length
         ? `<div class="section-card"><div class="section-card-body"><p class="empty-state">No submissions for this week.</p></div></div>`
         : groups.map(g => _renderTeamEmployeeGroup(g)).join('')
@@ -1838,6 +1863,32 @@ const Timesheet = (() => {
     mainPanel.querySelectorAll('.ts-reject-entry').forEach(btn =>
       btn.addEventListener('click', () => _openRejectModal(btn.dataset.id))
     )
+
+    const _updateBulkBar = () => {
+      const bar = document.getElementById('ts-bulk-bar')
+      if (!bar) return
+      const count = _teamSelectedIds.size
+      document.getElementById('ts-bulk-count').textContent = `${count} selected`
+      document.getElementById('ts-bulk-approve').disabled = count === 0
+      document.getElementById('ts-bulk-reject').disabled  = count === 0
+      document.getElementById('ts-select-all-pending').checked = count === allPendingIds.length
+    }
+
+    mainPanel.querySelectorAll('.ts-row-select').forEach(cb => {
+      cb.addEventListener('change', () => {
+        if (cb.checked) _teamSelectedIds.add(cb.dataset.id)
+        else _teamSelectedIds.delete(cb.dataset.id)
+        _updateBulkBar()
+      })
+    })
+    document.getElementById('ts-select-all-pending')?.addEventListener('change', ev => {
+      if (ev.target.checked) allPendingIds.forEach(id => _teamSelectedIds.add(id))
+      else _teamSelectedIds.clear()
+      mainPanel.querySelectorAll('.ts-row-select').forEach(cb => { cb.checked = _teamSelectedIds.has(cb.dataset.id) })
+      _updateBulkBar()
+    })
+    document.getElementById('ts-bulk-approve')?.addEventListener('click', () => _openBulkModal('approve'))
+    document.getElementById('ts-bulk-reject')?.addEventListener('click', () => _openBulkModal('reject'))
     mainPanel.querySelectorAll('.ts-acc-header').forEach(header => {
       header.addEventListener('click', () => {
         const bodyId  = header.dataset.target
@@ -2578,8 +2629,13 @@ const Timesheet = (() => {
       const areaName   = isInternal ? (e.internal_entity?.entity_name || '') : (e.entity?.entity_name || '')
       const lateFlag   = e.is_late ? `<span title="Logged late" style="margin-left:4px;font-size:11px;">🕐</span>` : ''
 
+      const selectable = e.status === 'submitted' && _canApproveEmployee(e.employee_id)
+
       return `
         <tr style="vertical-align:top;">
+          <td style="padding-top:14px;">
+            ${selectable ? `<input type="checkbox" class="ts-row-select" data-id="${e.id}" style="width:15px;height:15px;cursor:pointer;" ${_teamSelectedIds.has(e.id) ? 'checked' : ''}>` : ''}
+          </td>
           <td style="white-space:nowrap;font-size:12px;color:var(--text-muted);padding-top:14px;">${Utils.formatDate(e.date)}</td>
           <td style="padding-top:14px;">
             ${isInternal
@@ -2636,6 +2692,7 @@ const Timesheet = (() => {
           <table class="data-table">
             <thead>
               <tr>
+                <th></th>
                 <th>Date</th>
                 <th>Project</th>
                 <th>Description</th>
@@ -3855,6 +3912,134 @@ const Timesheet = (() => {
         if (personMode) { _loadPersonWeek() } else { _fetchTeamWeek() }
       }
     })
+  }
+
+  /* ── Bulk approve/reject (All Submissions view) ──────────── */
+  function _openBulkModal(action) {
+    // Re-derive from _teamEntries rather than trusting the Set blindly — a
+    // stale id (already decided by someone else, or no longer selectable)
+    // is simply dropped here instead of being sent to the server.
+    const ids = Array.from(_teamSelectedIds).filter(id => {
+      const e = _teamEntries.find(x => x.id === id)
+      return e && e.status === 'submitted' && _canApproveEmployee(e.employee_id)
+    })
+    if (!ids.length) { Utils.showToast('Nothing selected.', 'error'); return }
+
+    const isApprove = action === 'approve'
+    const n = ids.length
+
+    Utils.openModal(`
+      <div class="modal-header">
+        <h3 class="modal-title">${isApprove ? 'Approve' : 'Reject'} ${n} Entr${n === 1 ? 'y' : 'ies'}</h3>
+        <button class="modal-close" onclick="Utils.closeModal()">
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        ${isApprove
+          ? `<p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">This approves all ${n} selected entries at once.</p>`
+          : `<p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">This rejects all ${n} selected entries at once. Provide a reason so employees can fix and resubmit.</p>`
+        }
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">${isApprove ? 'Comment' : 'Reason for rejection'} <span style="color:var(--text-muted);font-weight:400;">${isApprove ? '(optional)' : ''}</span></label>
+          <textarea class="form-input" id="ts-bulk-comment" rows="3"
+            placeholder="${isApprove ? 'e.g. Looks good, keep it up!' : "e.g. Hours don't match the work described…"}"
+            style="resize:vertical;"></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn--ghost" onclick="Utils.closeModal()">Cancel</button>
+        <button class="btn ${isApprove ? 'btn--primary' : 'btn--danger'}" id="ts-bulk-confirm">${isApprove ? 'Approve All' : 'Reject All'}</button>
+      </div>
+    `)
+
+    document.getElementById('ts-bulk-confirm')?.addEventListener('click', async () => {
+      const comment = document.getElementById('ts-bulk-comment').value.trim()
+      const btn     = document.getElementById('ts-bulk-confirm')
+      btn.disabled    = true
+      btn.textContent = isApprove ? 'Approving…' : 'Rejecting…'
+      await (isApprove ? _bulkApproveEntries(ids, comment) : _bulkRejectEntries(ids, comment))
+      btn.disabled    = false
+      btn.textContent = isApprove ? 'Approve All' : 'Reject All'
+    })
+  }
+
+  function _notifyByEmployee(affected, buildMessage, type) {
+    const byEmp = {}
+    affected.forEach(e => { (byEmp[e.employee_id] ??= []).push(e.id) })
+    Object.entries(byEmp).forEach(([employee_id, entryIds]) => {
+      API.createNotification({
+        recipient_employee_id: employee_id,
+        type,
+        message: buildMessage(entryIds.length),
+        module: 'timesheet',
+      })
+    })
+  }
+
+  async function _bulkApproveEntries(ids, comment) {
+    const { data, error } = await Config.supabase
+      .from('timesheets')
+      .update({
+        status:           'approved',
+        approved_by:      _user.id,
+        approval_comment: comment || null,
+        acted_at:         new Date().toISOString(),
+        updated_at:       new Date().toISOString(),
+      })
+      .in('id', ids)
+      .eq('status', 'submitted')
+      .select('id, employee_id')
+
+    if (error) {
+      Utils.showToast('Failed to approve the selected entries.', 'error')
+      return
+    }
+
+    const affected = data || []
+    _notifyByEmployee(affected, n => `${n} of your timesheet entries ${n === 1 ? 'has' : 'have'} been approved${comment ? ': ' + comment : '.'}`, 'approval')
+
+    Utils.closeModal()
+    Utils.showToast(
+      affected.length < ids.length
+        ? `${affected.length} of ${ids.length} approved — the rest were already decided by someone else.`
+        : `${affected.length} entr${affected.length === 1 ? 'y' : 'ies'} approved.`,
+      'success'
+    )
+    _teamSelectedIds.clear()
+    await _fetchTeamWeek()
+  }
+
+  async function _bulkRejectEntries(ids, comment) {
+    const { data, error } = await Config.supabase
+      .from('timesheets')
+      .update({
+        status:             'rejected',
+        rejection_comment:  comment || null,
+        acted_at:           new Date().toISOString(),
+        updated_at:         new Date().toISOString(),
+      })
+      .in('id', ids)
+      .eq('status', 'submitted')
+      .select('id, employee_id')
+
+    if (error) {
+      Utils.showToast('Failed to reject the selected entries.', 'error')
+      return
+    }
+
+    const affected = data || []
+    _notifyByEmployee(affected, n => `${n} of your timesheet entries ${n === 1 ? 'was' : 'were'} rejected${comment ? ': ' + comment : '.'}`, 'rejection')
+
+    Utils.closeModal()
+    Utils.showToast(
+      affected.length < ids.length
+        ? `${affected.length} of ${ids.length} rejected — the rest were already decided by someone else.`
+        : `${affected.length} entr${affected.length === 1 ? 'y' : 'ies'} rejected.`,
+      'success'
+    )
+    _teamSelectedIds.clear()
+    await _fetchTeamWeek()
   }
 
   /* ── Date helpers ───────────────────────────────────────── */
