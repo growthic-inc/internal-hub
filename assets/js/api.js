@@ -377,8 +377,10 @@ const API = (() => {
       .order('created_at', { ascending: false })
   }
 
-  async function updateAssetRequest(id, data) {
-    return supabase.from('asset_requests').update(data).eq('id', id)
+  async function updateAssetRequest(id, data, expectedStatus) {
+    let q = supabase.from('asset_requests').update(data).eq('id', id)
+    if (expectedStatus) q = q.eq('status', expectedStatus)
+    return q.select('id')
   }
 
   /* ── Asset Return Requests ───────────────────────────────── */
@@ -409,8 +411,10 @@ const API = (() => {
       .order('created_at', { ascending: false })
   }
 
-  async function updateAssetReturnRequest(id, data) {
-    return supabase.from('asset_return_requests').update(data).eq('id', id)
+  async function updateAssetReturnRequest(id, data, expectedStatus) {
+    let q = supabase.from('asset_return_requests').update(data).eq('id', id)
+    if (expectedStatus) q = q.eq('status', expectedStatus)
+    return q.select('id')
   }
 
   async function getMyAssetRequests(employeeId) {
