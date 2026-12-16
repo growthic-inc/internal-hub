@@ -657,13 +657,19 @@ const Assets = (() => {
       const today   = now.split('T')[0]
 
       // 1. Mark request approved
-      const { error: reqErr } = await API.updateAssetRequest(reqId, {
+      const { data: reqData, error: reqErr } = await API.updateAssetRequest(reqId, {
         status:      'approved',
         hr_status:   'approved',
         hr_acted_by: _user.id,
         hr_acted_at: now,
-      })
+      }, 'pending_hr')
       if (reqErr) throw reqErr
+      if (!reqData || !reqData.length) {
+        Utils.showToast('This request was already decided by someone else — refreshing.', 'error')
+        await _refreshAll()
+        _renderRequestsTab()
+        return
+      }
 
       // 2. Auto-assign the asset
       const { error: assetErr } = await API.updateAsset(req.asset_id, {
@@ -730,15 +736,22 @@ const Assets = (() => {
       btn.disabled = true; btn.textContent = 'Rejecting…'
 
       const now = new Date().toISOString()
-      const { error } = await API.updateAssetRequest(reqId, {
+      const { data, error } = await API.updateAssetRequest(reqId, {
         status:      'rejected',
         hr_status:   'rejected',
         hr_note:     note,
         hr_acted_by: _user.id,
         hr_acted_at: now,
-      })
+      }, 'pending_hr')
 
       if (error) { Utils.showToast(error.message, 'error'); btn.disabled = false; btn.textContent = 'Reject'; return }
+      if (!data || !data.length) {
+        Utils.showToast('This request was already decided by someone else — refreshing.', 'error')
+        Utils.closeModal()
+        await _refreshAll()
+        _renderRequestsTab()
+        return
+      }
 
       await API.createNotification({
         recipient_employee_id: req.requested_by,
@@ -773,12 +786,18 @@ const Assets = (() => {
       const now = new Date().toISOString()
 
       // 1. Approve the return request
-      const { error: rrErr } = await API.updateAssetReturnRequest(returnReqId, {
+      const { data: rrData, error: rrErr } = await API.updateAssetReturnRequest(returnReqId, {
         status:      'approved',
         hr_acted_by: _user.id,
         hr_acted_at: now,
-      })
+      }, 'pending')
       if (rrErr) throw rrErr
+      if (!rrData || !rrData.length) {
+        Utils.showToast('This return request was already decided by someone else — refreshing.', 'error')
+        await _refreshAll()
+        _renderRequestsTab()
+        return
+      }
 
       // 2. Mark asset as available and unassign
       const { error: assetErr } = await API.updateAsset(rr.asset_id, {
@@ -854,12 +873,21 @@ const Assets = (() => {
       btn.disabled = true; btn.textContent = 'Rejecting…'
 
       const now = new Date().toISOString()
-      const { error } = await API.updateAssetReturnRequest(returnReqId, {
+      const { data, error } = await API.updateAssetReturnRequest(returnReqId, {
         status:      'rejected',
         hr_acted_by: _user.id,
         hr_acted_at: now,
         hr_notes:    note,
-      })
+      }, 'pending')
+
+      if (!error && (!data || !data.length)) {
+        btn.disabled = false; btn.textContent = 'Reject Return'
+        Utils.showToast('This return request was already decided by someone else — refreshing.', 'error')
+        Utils.closeModal()
+        await _refreshAll()
+        _renderRequestsTab()
+        return
+      }
 
       if (!error) {
         // Revert asset back to in_use
