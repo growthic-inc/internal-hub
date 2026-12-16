@@ -73,9 +73,12 @@ const Timesheet = (() => {
     return `${y}-${m}-${d}`
   }
 
-  // Matches the same 7-day edit-lock window payroll and Growthic One's
-  // own Timesheet tab use, so "missed" here means the same thing it
-  // means when payroll actually deducts for it.
+  // Matches the 7-day edit-lock window Growthic One's own Timesheet tab
+  // uses, so "missed" here means the same thing it means there: a draft
+  // that was never submitted for review counts as missed, same as no
+  // entry at all (see the 'draft' branch below). Payroll isn't run from
+  // this platform yet — when it is, its deduction logic needs to use
+  // this same definition.
   function _editLockDays() { return 7 }
 
   let _user         = null
@@ -281,7 +284,12 @@ const Timesheet = (() => {
       if (entry) {
         hours += parseFloat(entry.hours || 0)
         dayStatuses[iso] = entry.status
-        if (entry.status === 'draft')     draft++
+        // A draft was never submitted for review, so it's incomplete — it
+        // counts toward Missed the same as no entry at all (it also still
+        // counts as a draft, so the Draft column keeps showing it's stuck
+        // there rather than just blank). The day's calendar color stays
+        // 'draft' so HR can see it wasn't an unexplained gap.
+        if (entry.status === 'draft')     { draft++; missed++ }
         else if (entry.status === 'submitted' || entry.status === 'rejected') submitted++
         else if (entry.status === 'approved') approved++
       } else if (wfhDates.has(iso)) {
