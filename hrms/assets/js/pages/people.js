@@ -875,6 +875,14 @@ const People = (() => {
     document.getElementById('ppl-edit-probation-done')?.addEventListener('change', (e) => {
       const wrap = document.getElementById('ppl-edit-probation-date-wrap')
       if (wrap) wrap.style.display = e.target.checked ? 'block' : 'none'
+
+      // Convenience only — the DB trigger is what actually guarantees this.
+      // Only nudge Employment Type if it's still sitting on "Probation";
+      // leave it alone if HR already set it to something else.
+      const empTypeEl = document.getElementById('ppl-edit-emp-type')
+      if (e.target.checked && empTypeEl && empTypeEl.value === 'probation') {
+        empTypeEl.value = 'full_time'
+      }
     })
 
     document.getElementById('ppl-edit-save')?.addEventListener('click', () => _saveEditEmployee(empId))
