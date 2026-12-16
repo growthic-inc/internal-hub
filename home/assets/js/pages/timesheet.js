@@ -389,7 +389,7 @@ const Timesheet = (() => {
     const GREEN_BG = 'FFDCFCE7', GREEN_FG = 'FF166534'
     const GREY_BG = 'FFF1F5F9', GREY_FG = 'FF475569'
     const HRS = '0.0', PCT = '0.0%', DATEF = 'dd mmm yyyy', MONF = 'mmm yyyy'
-    const ON_TRACK = 0.85, CRITICAL = 0.60, FULL_DAY = 8
+    const ON_TRACK = 0.85, CRITICAL = 0.60, FULL_DAY = 9
     const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
     const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
@@ -415,7 +415,7 @@ const Timesheet = (() => {
     const cutoffISO = addD(ctx.todayISO, -ctx.lockDays)
     const endISO    = x.toISO < ctx.todayISO ? x.toISO : ctx.todayISO
 
-    // Expected hours on the screen's basis: 8h per non-Sunday, non-holiday day, from
+    // Expected hours on the screen's basis: 9h per non-Sunday, non-holiday day, from
     // the joining date up to today. Leave is NOT subtracted here (same as the screen).
     const expectedFor = (dr, fromISO, toISO) => {
       const start = dr.joining_date && dr.joining_date > fromISO ? dr.joining_date : fromISO
@@ -2377,8 +2377,8 @@ const Timesheet = (() => {
     const P = prevEntries || []
     const loggedHours   = E.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
     const prevLogged    = P.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
-    const expectedHours = workingDays * 7.5
-    const prevExpected  = _weekdaysInMonth(year, month - 1) * 7.5  // approx, no leaves for prev
+    const expectedHours = workingDays * 9
+    const prevExpected  = _weekdaysInMonth(year, month - 1) * 9  // approx, no leaves for prev
     const utilPct       = expectedHours > 0 ? Math.round((loggedHours / expectedHours) * 100) : 0
     const prevUtil      = prevExpected > 0 ? Math.round((prevLogged / prevExpected) * 100) : 0
     const utilDelta     = utilPct - prevUtil
@@ -2502,7 +2502,7 @@ const Timesheet = (() => {
           <div class="section-card" style="padding:16px;">
             <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);margin-bottom:6px;">Expected Hours</div>
             <div style="font-size:26px;font-weight:800;color:var(--text);">${expectedHours}h</div>
-            <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${workingDays} days × 7.5h</div>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${workingDays} days × 9h</div>
           </div>
           <div class="section-card" style="padding:16px;">
             <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);margin-bottom:6px;">Logged Hours</div>
@@ -3068,7 +3068,7 @@ const Timesheet = (() => {
         while (cur <= toDate && cur <= today) {
           const iso = _toISO(cur)
           if (cur.getDay() !== 0 && !_isHoliday(iso)) {
-            wdCount++; expected += 8
+            wdCount++; expected += 9
             if (cur <= teamCutoff && !loggedDates.has(iso)) { unfilled++; unfilledDates.push(iso) }
           }
           cur.setDate(cur.getDate() + 1)
@@ -3612,7 +3612,7 @@ const Timesheet = (() => {
         if (expCur.getDay() !== 0 && !_isHoliday(iso)) {
           if (!_isFullLeaveDay(iso, _myLeaves)) {
             workingDaysCount++
-            expectedHours += _isHalfLeaveDay(iso, _myLeaves) ? 4 : 8
+            expectedHours += _isHalfLeaveDay(iso, _myLeaves) ? 4.5 : 9
           }
         }
         expCur.setDate(expCur.getDate() + 1)
@@ -4043,14 +4043,7 @@ const Timesheet = (() => {
   }
 
   /* ── Date helpers ───────────────────────────────────────── */
-  // TEMPORARY: widen the normal 7-day edit lock through 2026-08-08 so the team
-  // can backfill 1 Jul – 1 Aug. Self-reverts to the normal 7-day window the
-  // day after — no manual follow-up needed. Remove once no longer needed.
-  // Requested by Sunil Naudiyal, 2026-08-06 (extends the 2026-08-03 backfill).
-  function _editLockDays() {
-    const todayISO = _toISO(new Date())
-    return todayISO <= '2026-08-08' ? 38 : 7
-  }
+  function _editLockDays() { return 7 }
   function _getMondayOf(date) {
     const d = new Date(date); const day = d.getDay()
     d.setDate(d.getDate() + (day === 0 ? -6 : 1 - day))
