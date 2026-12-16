@@ -327,6 +327,29 @@ const Timesheet = (() => {
     return wfhs.some(w => iso >= w.start_date && iso <= w.end_date)
   }
 
+  // Expected hours for a date range at the standard 9h workday (10am-7pm),
+  // used by both My Insights and Person Insights so the two can't drift
+  // apart again. Saturday is a working day — only Sunday is off. Company
+  // holidays and approved full-day leave are excluded entirely; a half-day
+  // leave still expects half a day (4.5h). Never counts a day after today —
+  // nothing is "expected" yet for a day that hasn't happened.
+  function _expectedHoursInRange(fromDate, toDate, leaves) {
+    const today = new Date()
+    let hours = 0, workingDays = 0
+    const cur = new Date(fromDate)
+    while (cur <= toDate && cur <= today) {
+      const iso = _toISO(cur)
+      if (cur.getDay() !== 0 && !_isHoliday(iso)) {
+        if (!_isFullLeaveDay(iso, leaves)) {
+          workingDays++
+          hours += _isHalfLeaveDay(iso, leaves) ? 4.5 : 9
+        }
+      }
+      cur.setDate(cur.getDate() + 1)
+    }
+    return { hours, workingDays }
+  }
+
   // Leave inside [fromISO, toISO], for the "Leave Taken" cards in Insights.
   //  • Only days up to today count — leave booked for next week hasn't been taken yet.
   //  • Approved = taken. Pending is tallied separately and never added to the total.
@@ -819,12 +842,13 @@ const Timesheet = (() => {
     return null
   }
 
+  // Working days in the month — Saturday is a working day, only Sunday is off.
   function _weekdaysInMonth(year, month) {
     let count = 0
     const days = new Date(year, month + 1, 0).getDate()
     for (let d = 1; d <= days; d++) {
       const dow = new Date(year, month, d).getDay()
-      if (dow !== 0 && dow !== 6) count++
+      if (dow !== 0) count++
     }
     return count
   }
@@ -835,12 +859,12 @@ const Timesheet = (() => {
       if (l.end_date < mS || l.start_date > mE) return
       if (l.is_half_day) {
         const dow = new Date(l.start_date).getDay()
-        if (l.start_date >= mS && l.start_date <= mE && dow !== 0 && dow !== 6) half += 0.5
+        if (l.start_date >= mS && l.start_date <= mE && dow !== 0) half += 0.5
       } else {
         const s = new Date(Math.max(new Date(l.start_date), new Date(mS)))
         const e = new Date(Math.min(new Date(l.end_date), new Date(mE)))
         for (let d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) {
-          if (d.getDay() !== 0 && d.getDay() !== 6) full++
+          if (d.getDay() !== 0) full++
         }
       }
     })
@@ -2367,31 +2391,38 @@ const Timesheet = (() => {
     const allLeaves = leaveData?.leaves || []
 
     // ── Working days & leaves ───────────────────────────────────
+    // Expected hours/working days come from the same day-by-day helper My
+    // Insights uses — Saturday is a working day, holidays and approved
+    // leave (full or half) are excluded. weekdays/leaveDays below are for
+    // the "X weekdays − Y leave" annotation text only.
     const weekdays    = _weekdaysInMonth(year, month)
     const leaveDays   = _leaveDaysInMonth(allLeaves, mS, mE)
-    const workingDays = Math.max(0, weekdays - leaveDays.full - leaveDays.half)
     const leavesLabel = leaveDays.total === 0 ? '0' : `${leaveDays.total}`
 
     // ── Hours ───────────────────────────────────────────────────
+    // Logged hours = submitted + approved entries only (drafts and rejected
+    // are not counted) — matches My Insights and Team Insights.
     const E = entries || []
     const P = prevEntries || []
-    const loggedHours   = E.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
-    const prevLogged    = P.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
-    const expectedHours = workingDays * 9
-    const prevExpected  = _weekdaysInMonth(year, month - 1) * 9  // approx, no leaves for prev
+    const loggedEntries = E.filter(e => ['submitted', 'approved'].includes(e.status))
+    const prevLoggedEntries = (P || []).filter(e => ['submitted', 'approved'].includes(e.status))
+    const loggedHours   = loggedEntries.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
+    const prevLogged    = prevLoggedEntries.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
+    const { hours: expectedHours, workingDays } = _expectedHoursInRange(mStart, mEnd, allLeaves)
+    const { hours: prevExpected }                = _expectedHoursInRange(pStart, pEnd, allLeaves)
     const utilPct       = expectedHours > 0 ? Math.round((loggedHours / expectedHours) * 100) : 0
     const prevUtil      = prevExpected > 0 ? Math.round((prevLogged / prevExpected) * 100) : 0
     const utilDelta     = utilPct - prevUtil
     const utilColor     = utilPct >= 85 ? '#1D9E75' : utilPct >= 70 ? '#F59E0B' : '#EF4444'
 
     // ── Time allocation ─────────────────────────────────────────
-    const clientHours   = E.filter(e => e.work_type === 'client').reduce((s, e) => s + parseFloat(e.hours || 0), 0)
-    const internalHours = E.filter(e => e.work_type !== 'client').reduce((s, e) => s + parseFloat(e.hours || 0), 0)
+    const clientHours   = loggedEntries.filter(e => e.work_type === 'client').reduce((s, e) => s + parseFloat(e.hours || 0), 0)
+    const internalHours = loggedEntries.filter(e => e.work_type !== 'client').reduce((s, e) => s + parseFloat(e.hours || 0), 0)
 
     // ── Top entities by effort ───────────────────────────────────
     const hasClientWork = clientHours > 0
     const breakdownMap  = {}
-    E.forEach(e => {
+    loggedEntries.forEach(e => {
       let key
       if (e.work_type === 'client') {
         // Group by client entity name; fall back to client name if entity not set
@@ -3604,19 +3635,7 @@ const Timesheet = (() => {
       const loggedEntries = periodEntries.filter(e => ['submitted', 'approved'].includes(e.status))
 
       // ── Expected hours ────────────────────────────────────────
-      let expectedHours    = 0
-      let workingDaysCount = 0
-      const expCur = new Date(effectiveFrom)
-      while (expCur <= toDate && expCur <= today) {
-        const iso = _toISO(expCur)
-        if (expCur.getDay() !== 0 && !_isHoliday(iso)) {
-          if (!_isFullLeaveDay(iso, _myLeaves)) {
-            workingDaysCount++
-            expectedHours += _isHalfLeaveDay(iso, _myLeaves) ? 4.5 : 9
-          }
-        }
-        expCur.setDate(expCur.getDate() + 1)
-      }
+      const { hours: expectedHours, workingDays: workingDaysCount } = _expectedHoursInRange(effectiveFrom, toDate, _myLeaves)
 
       // ── Logged hours & utilization ────────────────────────────
       const loggedHours = loggedEntries.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
