@@ -26,6 +26,14 @@ const Reimbursements = (() => {
     return _expenseTypes.find(e => e.value === value)?.name || Utils.getExpenseLabel(value)
   }
 
+  // A request submitted by a People & Culture employee may only be decided
+  // by a Super Admin — enforced for real by the `_guard_reimbursement_transition`
+  // DB trigger; this mirrors that rule in the UI so a regular HR reviewer
+  // never sees an actionable "Review" button they'd just get rejected on.
+  function _isPeopleCultureSubmitter(r) {
+    return Utils.getDeptSystemKey(r.submitter?.department) === 'people_culture'
+  }
+
   /* ── render ──────────────────────────────────────────────── */
   function render(user) {
     const isSuperAdmin = user.role === 'super_admin'
@@ -218,22 +226,26 @@ const Reimbursements = (() => {
       API.getReimbursementInbox('claim'),
     ])
 
-    // All pending requests — no department filter.
-    // HR has full approval authority same as Super Admin (except payment processing).
+    // All pending requests — no department filter. HR has full approval
+    // authority same as Super Admin, *except* a request submitted by a
+    // People & Culture employee — that needs a Super Admin specifically
+    // (canApproveRow below), and payment processing (separate tab).
     const preApprovals = paRes.data || []
     const claims       = clRes.data || []
+    const isSuperAdmin = _user.role === 'super_admin'
+    const canApproveRow = r => isSuperAdmin || !_isPeopleCultureSubmitter(r)
 
     content.innerHTML = `
       <div class="section-card mb-4">
         <div class="section-card-header"><h3>Pending Pre-Approval Requests</h3></div>
         <div class="section-card-body" id="inbox-preapprovals">
-          ${_renderPreApprovalTable(preApprovals, true, true)}
+          ${_renderPreApprovalTable(preApprovals, true, true, canApproveRow)}
         </div>
       </div>
       <div class="section-card">
         <div class="section-card-header"><h3>Pending Expense Claims</h3></div>
         <div class="section-card-body" id="inbox-claims">
-          ${_renderClaimTable(claims, true, true, false)}
+          ${_renderClaimTable(claims, true, true, false, canApproveRow)}
         </div>
       </div>
     `
@@ -261,9 +273,8 @@ const Reimbursements = (() => {
       API.getReimbursementInbox('claim'),
     ])
 
-    const hrOnly       = r => Utils.getDeptSystemKey(r.submitter?.department) === 'people_culture'
-    const preApprovals = (paRes.data || []).filter(hrOnly)
-    const claims       = (clRes.data || []).filter(hrOnly)
+    const preApprovals = (paRes.data || []).filter(_isPeopleCultureSubmitter)
+    const claims       = (clRes.data || []).filter(_isPeopleCultureSubmitter)
 
     content.innerHTML = `
       <div class="section-card mb-4">
@@ -758,10 +769,32 @@ const Reimbursements = (() => {
       else                         updates.hr_remarks         = remarks
     }
 
-    const { error } = await Config.supabase
-      .from('reimbursements').update(updates).eq('id', record.id)
+    // Guard against acting on a stale read: only write if the row is still
+    // 'pending' as of this instant. If someone else already decided it
+    // (another reviewer, from the Inbox or the HR Requests tab) between
+    // when this list loaded and now, `data` comes back empty rather than
+    // silently overwriting their decision — the `_guard_reimbursement_transition`
+    // DB trigger would reject the write either way, but this check gives a
+    // clear message instead of a raw database error.
+    const { data, error } = await Config.supabase
+      .from('reimbursements')
+      .update(updates)
+      .eq('id', record.id)
+      .eq('status', 'pending')
+      .select('id')
 
-    if (error) { Utils.showToast('Action failed: ' + error.message, 'error'); return }
+    if (error) {
+      Utils.showToast(error.message, 'error')
+      document.getElementById('approve-btn').disabled = false
+      document.getElementById('reject-btn').disabled  = false
+      return
+    }
+    if (!data || !data.length) {
+      Utils.showToast('This request was already decided by someone else — refreshing.', 'error')
+      Utils.closeModal()
+      _loadTab(_activeTab)
+      return
+    }
 
     if (record.employee_id) {
       const label = isClaim ? 'reimbursement claim' : 'pre-approval request'
@@ -778,9 +811,9 @@ const Reimbursements = (() => {
     }
 
     // After a claim is approved, notify whoever can actually mark it paid —
-    // role = 'finance' or 'super_admin' (matches the reimb_update /
-    // people_culture_can_update_reimbursements RLS restriction). The
-    // 'finance' role is currently unheld by anyone, so in practice this
+    // role = 'finance' or 'super_admin' (matches the "approved -> paid"
+    // rule in the reimbursements state-machine trigger). The 'finance'
+    // role is currently unheld by anyone, so in practice this
     // reaches Super Admin — but querying by role (not the empty 'finance'
     // department) means it'll reach a real finance hire automatically too.
     if (decision === 'approved' && isClaim) {
@@ -834,15 +867,26 @@ const Reimbursements = (() => {
       btn.disabled  = true
       btn.textContent = 'Processing…'
 
-      const { error } = await Config.supabase
+      // Same stale-read guard as approve/reject: only pay a claim that is
+      // still 'approved' right now, so this can't double-pay or pay a claim
+      // someone else just reversed.
+      const { data, error } = await Config.supabase
         .from('reimbursements')
         .update({ status: 'paid', paid_by: _user.id, paid_at: new Date().toISOString() })
         .eq('id', claimId)
+        .eq('status', 'approved')
+        .select('id')
 
       if (error) {
-        Utils.showToast('Failed: ' + error.message, 'error')
+        Utils.showToast(error.message, 'error')
         btn.disabled    = false
         btn.textContent = 'Confirm Payment'
+        return
+      }
+      if (!data || !data.length) {
+        Utils.showToast('This claim is no longer approved — refreshing.', 'error')
+        Utils.closeModal()
+        _loadPaymentTab()
         return
       }
 
