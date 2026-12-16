@@ -484,7 +484,6 @@ const Timesheet = (() => {
         else if (leaveFull[d])      {
           status = 'Leave'; notes.push(leaveFull[d])
           if (reported > 0) notes.push('hours also logged')
-          else if (d <= cutoffISO) notes.push('counted as an unfilled day on the screen (leave is not subtracted yet)')
         }
         else if (reported >= FULL_DAY) status = 'Filled'
         else if (reported > 0)         status = 'Short'
@@ -3093,14 +3092,19 @@ const Timesheet = (() => {
         const activeEntries = drEntries.filter(e => e.date >= effFromISO && ['submitted', 'approved'].includes(e.status))
         const logged = activeEntries.reduce((s, e) => s + parseFloat(e.hours || 0), 0)
         const loggedDates = new Set(activeEntries.map(e => e.date))
+        const drLeaves = _teamLeave.filter(l => l.employee_id === dr.id)
         let expected = 0, wdCount = 0, unfilled = 0
         const unfilledDates = []
         const cur = new Date(effFrom)
         while (cur <= toDate && cur <= today) {
           const iso = _toISO(cur)
           if (cur.getDay() !== 0 && !_isHoliday(iso)) {
-            wdCount++; expected += 9
-            if (cur <= teamCutoff && !loggedDates.has(iso)) { unfilled++; unfilledDates.push(iso) }
+            wdCount++
+            // A day on approved full-day leave isn't expected, and can't be "unfilled" either.
+            if (!_isFullLeaveDay(iso, drLeaves)) {
+              expected += _isHalfLeaveDay(iso, drLeaves) ? 4.5 : 9
+              if (cur <= teamCutoff && !loggedDates.has(iso)) { unfilled++; unfilledDates.push(iso) }
+            }
           }
           cur.setDate(cur.getDate() + 1)
         }
