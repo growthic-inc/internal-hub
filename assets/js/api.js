@@ -1770,6 +1770,13 @@ const API = (() => {
     return supabase.from('company_holidays').insert(data).select().single()
   }
 
+  // Bulk Excel import: `date` is unique on the table, so this upserts on it —
+  // re-uploading a corrected sheet updates a holiday already on that date
+  // instead of erroring or duplicating.
+  async function bulkUpsertCompanyHolidays(rows) {
+    return supabase.from('company_holidays').upsert(rows, { onConflict: 'date' }).select()
+  }
+
   async function deleteCompanyHoliday(id) {
     return supabase.from('company_holidays').delete().eq('id', id)
   }
@@ -2296,7 +2303,7 @@ const API = (() => {
     getApprovalHistoryClientVisit, getAllClientVisits, createClientVisit, updateClientVisit,
     getAttendanceConflicts,
     getWfhQuotas, createWfhQuota, deleteWfhQuota,
-    getCompanyHolidays, addCompanyHoliday, deleteCompanyHoliday,
+    getCompanyHolidays, addCompanyHoliday, bulkUpsertCompanyHolidays, deleteCompanyHoliday,
     getCompanyEvents, getUpcomingCompanyEvents, createCompanyEvent, updateCompanyEvent, deleteCompanyEvent,
     getAnnouncements, createAnnouncement, updateAnnouncement, deleteAnnouncement,
     uploadAnnouncementImage,
