@@ -29,6 +29,13 @@ const LeaveTracker = (() => {
   let _leaveTypes       = []
   let _holidays         = []
   let _events           = []
+  // Which year the Holidays / Company Events settings panels are showing —
+  // starts null (defaults to the current calendar year on first load) so
+  // switching the year selector doesn't get stomped back to "today" on
+  // every re-render, and so HR can pre-load next year's holidays/events in
+  // December without it snapping back to the current year after each save.
+  let _holidaysYear     = null
+  let _eventsYear       = null
   let _canViewTeamAtt   = false
   let _canUploadAttendance = false
   let _teamAttMonth     = null
@@ -480,6 +487,88 @@ const LeaveTracker = (() => {
 
     } catch (err) {
       console.error('[Attendance Upload]', err)
+      if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Error: ${Utils.escapeHtml(err.message)}</p>`
+    }
+  }
+
+  /* ── Holidays: bulk Excel upload ─────────────────────────── */
+  // Two columns, "Date" and "Name" (header names matched case-insensitively,
+  // first and second column used if the headers don't match). A date cell
+  // can be an Excel date, a Date object (cellDates:true) or an ISO/"DD-MM-
+  // YYYY"/"DD/MM/YYYY" string. Rows upsert on `date` (unique in the table),
+  // so re-uploading a corrected sheet overwrites same-date rows instead of
+  // erroring or duplicating.
+  function _parseHolidayDate(v) {
+    if (v instanceof Date && !isNaN(v)) return _toISO(v)
+    const s = String(v).trim()
+    if (!s) return null
+    let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/)
+    if (m) return `${m[1]}-${m[2]}-${m[3]}`
+    m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/)
+    if (m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`
+    const d = new Date(s)
+    return isNaN(d) ? null : _toISO(d)
+  }
+
+  async function _processHolidaysUpload(file) {
+    const resultEl = document.getElementById('lt-holidays-upload-result')
+    if (resultEl) resultEl.innerHTML = '<p style="font-size:13px;color:var(--text-muted);">Processing…</p>'
+
+    try {
+      const data = await file.arrayBuffer()
+      const wb   = XLSX.read(data, { type: 'array', cellDates: true })
+      const ws   = wb.Sheets[wb.SheetNames[0]]
+      const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
+        .filter(r => r.some(c => String(c).trim() !== ''))
+
+      if (!rows.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">The file has no rows.</p>'
+        return
+      }
+
+      // First row is a header if its first cell isn't itself a parseable date.
+      let dateCol = 0, nameCol = 1, dataRows = rows
+      const header = rows[0].map(c => String(c).trim().toLowerCase())
+      if (!_parseHolidayDate(rows[0][0])) {
+        dataRows = rows.slice(1)
+        const di = header.findIndex(h => h.includes('date'))
+        const ni = header.findIndex(h => h.includes('name') || h.includes('holiday'))
+        if (di >= 0) dateCol = di
+        if (ni >= 0) nameCol = ni
+      }
+
+      const upserts = [], skipped = []
+      dataRows.forEach((r, i) => {
+        const date = _parseHolidayDate(r[dateCol])
+        const name = String(r[nameCol] || '').trim()
+        if (!date || !name) { skipped.push(`Row ${i + 2}: ${!date ? 'unreadable date' : 'missing name'}`); return }
+        upserts.push({ date, name, created_by: _user.id })
+      })
+
+      if (!upserts.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">No valid rows found — check the Date and Name columns.</p>'
+        return
+      }
+
+      const { data: saved, error } = await API.bulkUpsertCompanyHolidays(upserts)
+      if (error) {
+        if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Upload failed: ${Utils.escapeHtml(error.message)}</p>`
+        return
+      }
+
+      // Jump the view to the year the uploaded holidays belong to, so they're
+      // immediately visible instead of silently landing outside the selected year.
+      const years = [...new Set(upserts.map(u => u.date.slice(0, 4)))]
+      if (years.length === 1) _holidaysYear = parseInt(years[0], 10)
+
+      const msg = `Uploaded ${saved?.length || upserts.length} holiday${(saved?.length || upserts.length) === 1 ? '' : 's'}`
+        + (skipped.length ? ` — ${skipped.length} row(s) skipped (${skipped.slice(0, 3).join('; ')}${skipped.length > 3 ? '…' : ''}).` : '.')
+      Utils.showToast(msg, skipped.length ? 'warning' : 'success')
+      if (resultEl) resultEl.innerHTML = ''
+      _loadSettingsTab()
+
+    } catch (err) {
+      console.error('[Holidays Upload]', err)
       if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Error: ${Utils.escapeHtml(err.message)}</p>`
     }
   }
@@ -1871,11 +1960,15 @@ const LeaveTracker = (() => {
     const now      = new Date()
     const curMonth = now.getMonth() + 1
     const curYear  = now.getFullYear()
+    if (_holidaysYear == null) _holidaysYear = curYear
+    if (_eventsYear   == null) _eventsYear   = curYear
+    const holYear = _holidaysYear
+    const evtYear = _eventsYear
 
     const [ltRes, holRes, evtRes, quotaRes, creditsRes, attSettingsRes] = await Promise.all([
       API.getLeaveTypes(),
-      API.getCompanyHolidays(curYear),
-      API.getCompanyEvents(curYear),
+      API.getCompanyHolidays(holYear),
+      API.getCompanyEvents(evtYear),
       API.getWfhQuotas(null, curYear),
       API.getAllLeaveCredits(curYear),
       API.getAppSettings('attendance'),
@@ -2026,9 +2119,22 @@ const LeaveTracker = (() => {
       <!-- ── Holidays ── -->
       <div class="lt-settings-section section-card mb-4">
         <div class="section-card-header">
-          <h3>Holidays (${curYear})</h3>
-          <button class="btn btn--primary btn--sm" id="lt-add-holiday-btn">+ Add Holiday</button>
+          <h3>Holidays</h3>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input class="form-input" type="number" id="lt-holidays-year"
+              value="${holYear}" min="2020" max="2099"
+              style="width:80px;text-align:center;" />
+            <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
+              Upload Excel
+              <input type="file" id="lt-holidays-upload-input" accept=".xls,.xlsx" style="display:none;">
+            </label>
+            <button class="btn btn--primary btn--sm" id="lt-add-holiday-btn">+ Add Holiday</button>
+          </div>
         </div>
+        <p class="text-muted" style="font-size:12px;margin:0;padding:10px 16px;border-bottom:1px solid var(--border);">
+          Bulk-import a year's holiday calendar from Excel: two columns, <b>Date</b> and <b>Name</b>, one holiday per row. Re-uploading updates a holiday already on that date instead of duplicating it.
+        </p>
+        <div id="lt-holidays-upload-result" style="padding:0 16px;"></div>
         <div class="section-card-body" style="padding:0;" id="lt-holidays-body">
           ${_renderHolidaysTable(allHolidays)}
         </div>
@@ -2106,8 +2212,13 @@ const LeaveTracker = (() => {
       <!-- ── Company Events ── -->
       <div class="lt-settings-section section-card">
         <div class="section-card-header">
-          <h3>Company Events (${curYear})</h3>
-          <button class="btn btn--primary btn--sm" id="lt-add-event-btn">+ Add Event</button>
+          <h3>Company Events</h3>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input class="form-input" type="number" id="lt-events-year"
+              value="${evtYear}" min="2020" max="2099"
+              style="width:80px;text-align:center;" />
+            <button class="btn btn--primary btn--sm" id="lt-add-event-btn">+ Add Event</button>
+          </div>
         </div>
         <p class="text-muted" style="font-size:12px;margin:0;padding:10px 16px;border-bottom:1px solid var(--border);">
           The next upcoming event (within 7 days) appears as a banner on everyone's Home page, so write the title and description for the whole team.
@@ -2679,6 +2790,22 @@ const LeaveTracker = (() => {
     _bindQuotaDeleteButtons()
 
     /* ── Holiday actions ── */
+    document.getElementById('lt-holidays-year')?.addEventListener('change', async function () {
+      const yr = parseInt(this.value, 10)
+      if (!yr || yr < 2020) return
+      _holidaysYear = yr
+      const res  = await API.getCompanyHolidays(yr)
+      _holidays  = res.data || []
+      const body = document.getElementById('lt-holidays-body')
+      if (body) body.innerHTML = _renderHolidaysTable(_holidays)
+      _bindHolidayDeleteButtons()
+    })
+    document.getElementById('lt-holidays-upload-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files[0]
+      if (!file) return
+      await _processHolidaysUpload(file)
+      e.target.value = ''
+    })
     document.getElementById('lt-add-holiday-btn')?.addEventListener('click', () => {
       document.getElementById('lt-add-holiday-form').style.display = 'block'
     })
@@ -2696,24 +2823,24 @@ const LeaveTracker = (() => {
       btn.disabled = false
       if (error) { Utils.showToast('Failed: ' + error.message, 'error'); return }
       Utils.showToast('Holiday added.', 'success')
-      const holRes = await API.getCompanyHolidays(curYear)
+      const holRes = await API.getCompanyHolidays(_holidaysYear)
       _holidays = holRes.data || []
       _loadSettingsTab()
     })
 
-    document.querySelectorAll('[data-delete-holiday]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        if (!confirm('Delete this holiday?')) return
-        const { error } = await API.deleteCompanyHoliday(btn.dataset.deleteHoliday)
-        if (error) { Utils.showToast('Failed: ' + error.message, 'error'); return }
-        Utils.showToast('Holiday deleted.', 'success')
-        const holRes = await API.getCompanyHolidays(curYear)
-        _holidays = holRes.data || []
-        _loadSettingsTab()
-      })
-    })
+    _bindHolidayDeleteButtons()
 
     /* ── Company Event actions ── */
+    document.getElementById('lt-events-year')?.addEventListener('change', async function () {
+      const yr = parseInt(this.value, 10)
+      if (!yr || yr < 2020) return
+      _eventsYear = yr
+      const res  = await API.getCompanyEvents(yr)
+      _events    = res.data || []
+      const body = document.getElementById('lt-events-body')
+      if (body) body.innerHTML = _renderEventsTable(_events)
+      _bindEventActionButtons()
+    })
     const _toggleEvtTimeFields = () => {
       const isTime = document.getElementById('lt-new-evt-duration')?.value === 'specific_time'
       document.getElementById('lt-evt-time-start-wrap').style.display = isTime ? '' : 'none'
@@ -2780,10 +2907,20 @@ const LeaveTracker = (() => {
       btn.disabled = false
       if (error) { Utils.showToast('Failed: ' + error.message, 'error'); return }
       Utils.showToast(editId ? 'Event updated.' : 'Event created.', 'success')
-      const evtRes = await API.getCompanyEvents(curYear)
+      const evtRes = await API.getCompanyEvents(_eventsYear)
       _events = evtRes.data || []
       _loadSettingsTab()
     })
+
+    _bindEventActionButtons()
+  }
+
+  function _bindEventActionButtons() {
+    const toggleEvtTimeFields = () => {
+      const isTime = document.getElementById('lt-new-evt-duration')?.value === 'specific_time'
+      document.getElementById('lt-evt-time-start-wrap').style.display = isTime ? '' : 'none'
+      document.getElementById('lt-evt-time-end-wrap').style.display   = isTime ? '' : 'none'
+    }
 
     document.querySelectorAll('[data-edit-event]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2795,7 +2932,7 @@ const LeaveTracker = (() => {
         document.getElementById('lt-new-evt-duration').value = btn.dataset.duration || 'full_day'
         document.getElementById('lt-new-evt-time-start').value = btn.dataset.timeStart || ''
         document.getElementById('lt-new-evt-time-end').value   = btn.dataset.timeEnd || ''
-        _toggleEvtTimeFields()
+        toggleEvtTimeFields()
         document.getElementById('lt-save-event-btn').dataset.editEventId = btn.dataset.editEvent
         document.getElementById('lt-add-event-form').style.display = 'block'
         document.getElementById('lt-new-evt-title').focus()
@@ -2808,9 +2945,27 @@ const LeaveTracker = (() => {
         const { error } = await API.deleteCompanyEvent(btn.dataset.deleteEvent)
         if (error) { Utils.showToast('Failed: ' + error.message, 'error'); return }
         Utils.showToast('Event deleted.', 'success')
-        const evtRes = await API.getCompanyEvents(curYear)
+        const evtRes = await API.getCompanyEvents(_eventsYear)
         _events = evtRes.data || []
-        _loadSettingsTab()
+        const body = document.getElementById('lt-events-body')
+        if (body) body.innerHTML = _renderEventsTable(_events)
+        _bindEventActionButtons()
+      })
+    })
+  }
+
+  function _bindHolidayDeleteButtons() {
+    document.querySelectorAll('[data-delete-holiday]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('Delete this holiday?')) return
+        const { error } = await API.deleteCompanyHoliday(btn.dataset.deleteHoliday)
+        if (error) { Utils.showToast('Failed: ' + error.message, 'error'); return }
+        Utils.showToast('Holiday deleted.', 'success')
+        const holRes = await API.getCompanyHolidays(_holidaysYear)
+        _holidays = holRes.data || []
+        const body = document.getElementById('lt-holidays-body')
+        if (body) body.innerHTML = _renderHolidaysTable(_holidays)
+        _bindHolidayDeleteButtons()
       })
     })
   }
