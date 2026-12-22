@@ -36,6 +36,11 @@ const LeaveTracker = (() => {
   // December without it snapping back to the current year after each save.
   let _holidaysYear     = null
   let _eventsYear       = null
+  // Settings tab accordion: which sections are expanded, keyed by section
+  // id. Starts empty (everything collapsed) for a clean first view; stays
+  // in module state (not reset on reload) so expanding a section survives
+  // a save in that section.
+  let _openSections    = {}
   let _canViewTeamAtt   = false
   let _canUploadAttendance = false
   let _teamAttMonth     = null
@@ -569,6 +574,300 @@ const LeaveTracker = (() => {
 
     } catch (err) {
       console.error('[Holidays Upload]', err)
+      if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Error: ${Utils.escapeHtml(err.message)}</p>`
+    }
+  }
+
+  /* ── Leave Types (+ Leave Policy): bulk Excel upload ─────────
+     Columns: Name (required), Active, Deductible, Unpaid, Annual Days,
+     Accrual Frequency. Matched by name (unique on the table), so a
+     re-upload updates an existing type instead of duplicating it. This
+     is the same underlying table the Leave Policy section edits, so its
+     upload button calls this too. */
+  async function _processLeaveTypesUpload(file, resultElId) {
+    const resultEl = document.getElementById(resultElId)
+    if (resultEl) resultEl.innerHTML = '<p style="font-size:13px;color:var(--text-muted);">Processing…</p>'
+    try {
+      const rows = await _xlsxRowsFromFile(file)
+      if (!rows.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">The file has no rows.</p>'
+        return
+      }
+
+      const header = rows[0].map(c => String(c).trim().toLowerCase())
+      const nameCol   = _findCol(header, ['name'])
+      const activeCol = _findCol(header, ['active'])
+      const dedCol    = _findCol(header, ['deduct'])
+      const unpaidCol = _findCol(header, ['unpaid'])
+      const daysCol   = _findCol(header, ['annual day', 'days'])
+      const freqCol   = _findCol(header, ['frequency', 'accrual'])
+      const dataRows  = nameCol >= 0 ? rows.slice(1) : rows
+
+      const FREQS = ['monthly', 'quarterly', 'half_yearly', 'yearly']
+      const upserts = [], skipped = []
+      dataRows.forEach((r, i) => {
+        const name = String(r[nameCol >= 0 ? nameCol : 0] || '').trim()
+        if (!name) { skipped.push(`Row ${i + 2}: missing name`); return }
+        const freqRaw = freqCol >= 0 ? String(r[freqCol] || '').trim().toLowerCase().replace(/[\s-]+/g, '_') : ''
+        upserts.push({
+          name,
+          is_active:         activeCol >= 0 ? _parseBool(r[activeCol], true) : true,
+          is_deductible:     dedCol    >= 0 ? _parseBool(r[dedCol], false)   : false,
+          is_unpaid:         unpaidCol >= 0 ? _parseBool(r[unpaidCol], false): false,
+          annual_days:       daysCol   >= 0 && r[daysCol] !== '' ? parseFloat(r[daysCol]) : null,
+          accrual_frequency: FREQS.includes(freqRaw) ? freqRaw : null,
+          created_by: _user.id,
+        })
+      })
+
+      if (!upserts.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">No valid rows found — check the Name column.</p>'
+        return
+      }
+
+      const { data: saved, error } = await API.bulkUpsertLeaveTypes(upserts)
+      if (error) {
+        if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Upload failed: ${Utils.escapeHtml(error.message)}</p>`
+        return
+      }
+
+      const msg = `Uploaded ${saved?.length || upserts.length} leave type${(saved?.length || upserts.length) === 1 ? '' : 's'}`
+        + (skipped.length ? ` — ${skipped.length} row(s) skipped (${skipped.slice(0, 3).join('; ')}${skipped.length > 3 ? '…' : ''}).` : '.')
+      Utils.showToast(msg, skipped.length ? 'warning' : 'success')
+      if (resultEl) resultEl.innerHTML = ''
+      _loadSettingsTab()
+    } catch (err) {
+      console.error('[Leave Types Upload]', err)
+      if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Error: ${Utils.escapeHtml(err.message)}</p>`
+    }
+  }
+
+  /* ── WFH Quotas: bulk Excel upload ───────────────────────────
+     Columns: Scope (Department/Individual), Department or Employee (name
+     or email), Month, Year, Max Days. wfh_quotas has no conflict target
+     PostgREST can upsert on, so rows are inserted one at a time; a row
+     that collides with an existing quota (same dept/employee + month +
+     year) is reported as skipped rather than failing the whole batch. */
+  async function _processWfhQuotasUpload(file) {
+    const resultEl = document.getElementById('lt-quotas-upload-result')
+    if (resultEl) resultEl.innerHTML = '<p style="font-size:13px;color:var(--text-muted);">Processing…</p>'
+    try {
+      const rows = await _xlsxRowsFromFile(file)
+      if (!rows.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">The file has no rows.</p>'
+        return
+      }
+
+      const header = rows[0].map(c => String(c).trim().toLowerCase())
+      const scopeCol = _findCol(header, ['scope'])
+      const deptCol  = _findCol(header, ['department', 'dept'])
+      const empCol   = _findCol(header, ['employee'])
+      const monthCol = _findCol(header, ['month'])
+      const yearCol  = _findCol(header, ['year'])
+      const maxCol   = _findCol(header, ['max day', 'days'])
+      const dataRows = scopeCol >= 0 ? rows.slice(1) : rows
+
+      let created = 0
+      const skipped = []
+      for (let i = 0; i < dataRows.length; i++) {
+        const r = dataRows[i]
+        const rowNum = i + 2
+        const scopeRaw = String(r[scopeCol >= 0 ? scopeCol : 0] || '').trim().toLowerCase()
+        const scope = scopeRaw.startsWith('ind') ? 'individual' : (scopeRaw.startsWith('dep') ? 'department' : null)
+        const month = monthCol >= 0 ? _resolveMonth(r[monthCol]) : null
+        const year  = yearCol  >= 0 ? parseInt(r[yearCol], 10) : null
+        const max   = maxCol   >= 0 ? parseFloat(r[maxCol]) : null
+
+        if (!scope || !month || !year || !max) {
+          skipped.push(`Row ${rowNum}: missing or unreadable scope/month/year/max days`); continue
+        }
+
+        const payload = { scope, month, year, max_days: max, created_by: _user.id }
+        if (scope === 'department') {
+          const slug = deptCol >= 0 ? _resolveDeptSlug(r[deptCol]) : null
+          if (!slug) { skipped.push(`Row ${rowNum}: department not recognized`); continue }
+          payload.department = slug
+        } else {
+          const emp = empCol >= 0 ? _resolveEmployee(r[empCol]) : null
+          if (!emp) { skipped.push(`Row ${rowNum}: employee not found`); continue }
+          payload.employee_id = emp.id
+        }
+
+        const { error } = await API.createWfhQuota(payload)
+        if (error) { skipped.push(`Row ${rowNum}: ${error.message.includes('duplicate') ? 'a quota already exists for that month' : error.message}`); continue }
+        created++
+      }
+
+      if (!created && !skipped.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">No valid rows found.</p>'
+        return
+      }
+
+      const msg = `Added ${created} WFH quota${created === 1 ? '' : 's'}`
+        + (skipped.length ? ` — ${skipped.length} row(s) skipped (${skipped.slice(0, 3).join('; ')}${skipped.length > 3 ? '…' : ''}).` : '.')
+      Utils.showToast(msg, skipped.length ? 'warning' : 'success')
+      if (resultEl) resultEl.innerHTML = ''
+      _loadSettingsTab()
+    } catch (err) {
+      console.error('[WFH Quotas Upload]', err)
+      if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Error: ${Utils.escapeHtml(err.message)}</p>`
+    }
+  }
+
+  /* ── Leave Allocations (Leave Credits): bulk Excel upload ────
+     Columns: Employee (name or email), Leave Type, Days, Year, Notes.
+     leave_credits has no unique constraint for manual credits, so a
+     re-upload would otherwise create duplicate rows; this matches each
+     row against already-loaded credits for the same employee + type +
+     year (excluding auto-credits) and updates that row instead of
+     inserting a new one — the same "set" semantics as the single-row
+     Add/Edit form. */
+  async function _processLeaveCreditsUpload(file) {
+    const resultEl = document.getElementById('lt-credits-upload-result')
+    if (resultEl) resultEl.innerHTML = '<p style="font-size:13px;color:var(--text-muted);">Processing…</p>'
+    try {
+      const rows = await _xlsxRowsFromFile(file)
+      if (!rows.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">The file has no rows.</p>'
+        return
+      }
+
+      const header  = rows[0].map(c => String(c).trim().toLowerCase())
+      const empCol   = _findCol(header, ['employee'])
+      const typeCol  = _findCol(header, ['leave type', 'type'])
+      const daysCol  = _findCol(header, ['days'])
+      const yearCol  = _findCol(header, ['year'])
+      const notesCol = _findCol(header, ['notes'])
+      const dataRows = empCol >= 0 ? rows.slice(1) : rows
+
+      const ltRes = await API.getLeaveTypes()
+      const allLeaveTypes = ltRes.data || []
+
+      const parsed = [], skipped = []
+      dataRows.forEach((r, i) => {
+        const rowNum = i + 2
+        const emp  = empCol  >= 0 ? _resolveEmployee(r[empCol]) : null
+        const type = typeCol >= 0 ? _resolveLeaveType(r[typeCol], allLeaveTypes) : null
+        const days = daysCol >= 0 ? parseFloat(r[daysCol]) : null
+        const year = yearCol >= 0 ? parseInt(r[yearCol], 10) : null
+        if (!emp)  { skipped.push(`Row ${rowNum}: employee not found`); return }
+        if (!type) { skipped.push(`Row ${rowNum}: leave type not recognized`); return }
+        if (!days || !year) { skipped.push(`Row ${rowNum}: missing or unreadable days/year`); return }
+        parsed.push({
+          employee_id: emp.id, leave_type_id: type.id, year, credited_days: days,
+          notes: notesCol >= 0 ? (String(r[notesCol] || '').trim() || null) : null,
+        })
+      })
+
+      if (!parsed.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">No valid rows found — check the Employee, Leave Type, Days and Year columns.</p>'
+        return
+      }
+
+      // Fetch existing manual credits for every year present, to update
+      // rather than duplicate.
+      const years = [...new Set(parsed.map(p => p.year))]
+      const existingByYear = {}
+      for (const yr of years) {
+        const res = await API.getAllLeaveCredits(yr)
+        existingByYear[yr] = (res.data || []).filter(c => !c.is_auto)
+      }
+
+      let created = 0, updated = 0
+      const failed = []
+      for (const row of parsed) {
+        const match = existingByYear[row.year]?.find(c => c.employee_id === row.employee_id && c.leave_type_id === row.leave_type_id)
+        if (match) {
+          const { error } = await API.updateLeaveCredit(match.id, { credited_days: row.credited_days, notes: row.notes })
+          if (error) { failed.push(error.message); continue }
+          updated++
+        } else {
+          const { error } = await API.addLeaveCredit({ ...row, credited_by: _user.id })
+          if (error) { failed.push(error.message); continue }
+          created++
+        }
+      }
+
+      const msg = `Allocations: ${created} added, ${updated} updated`
+        + (skipped.length ? `, ${skipped.length} row(s) skipped (${skipped.slice(0, 3).join('; ')}${skipped.length > 3 ? '…' : ''})` : '')
+        + (failed.length ? `, ${failed.length} failed` : '') + '.'
+      Utils.showToast(msg, (skipped.length || failed.length) ? 'warning' : 'success')
+      if (resultEl) resultEl.innerHTML = ''
+      _loadSettingsTab()
+    } catch (err) {
+      console.error('[Leave Credits Upload]', err)
+      if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Error: ${Utils.escapeHtml(err.message)}</p>`
+    }
+  }
+
+  /* ── Company Events: bulk Excel upload ───────────────────────
+     Columns: Title, Start Date, End Date, Duration, Start Time, End
+     Time, Location, Description. Always inserted with notify_email
+     false — a bulk import should never mass-email the company the way
+     adding one event normally can. */
+  async function _processCompanyEventsUpload(file) {
+    const resultEl = document.getElementById('lt-events-upload-result')
+    if (resultEl) resultEl.innerHTML = '<p style="font-size:13px;color:var(--text-muted);">Processing…</p>'
+    try {
+      const rows = await _xlsxRowsFromFile(file)
+      if (!rows.length) {
+        if (resultEl) resultEl.innerHTML = '<p style="color:#EF4444;font-size:13px;">The file has no rows.</p>'
+        return
+      }
+
+      const header = rows[0].map(c => String(c).trim().toLowerCase())
+      const titleCol = _findCol(header, ['title'])
+      const startCol = _findCol(header, ['start date', 'start'])
+      const endCol   = _findCol(header, ['end date', 'end'])
+      const durCol   = _findCol(header, ['duration'])
+      const stCol    = _findCol(header, ['start time'])
+      const etCol    = _findCol(header, ['end time'])
+      const locCol   = _findCol(header, ['location'])
+      const descCol  = _findCol(header, ['description'])
+      const dataRows = titleCol >= 0 ? rows.slice(1) : rows
+
+      const DURS = ['full_day', 'first_half', 'second_half', 'specific_time']
+      let created = 0
+      const skipped = []
+      for (let i = 0; i < dataRows.length; i++) {
+        const r = dataRows[i]
+        const rowNum = i + 2
+        const title = String(r[titleCol >= 0 ? titleCol : 0] || '').trim()
+        const start = startCol >= 0 ? _parseHolidayDate(r[startCol]) : null
+        if (!title || !start) { skipped.push(`Row ${rowNum}: missing or unreadable title/start date`); continue }
+        const end = (endCol >= 0 && _parseHolidayDate(r[endCol])) || start
+        const durRaw = durCol >= 0 ? String(r[durCol] || '').trim().toLowerCase().replace(/[\s-]+/g, '_') : 'full_day'
+        const duration = DURS.includes(durRaw) ? durRaw : 'full_day'
+
+        const payload = {
+          title, start_date: start, end_date: end, duration_type: duration,
+          location:    locCol  >= 0 ? (String(r[locCol]  || '').trim() || null) : null,
+          description: descCol >= 0 ? (String(r[descCol] || '').trim() || null) : null,
+          notify_email: false,
+          created_by: _user.id,
+        }
+        if (duration === 'specific_time') {
+          if (stCol >= 0 && r[stCol]) payload.start_time = String(r[stCol]).trim()
+          if (etCol >= 0 && r[etCol]) payload.end_time   = String(r[etCol]).trim()
+        }
+
+        const { error } = await API.createCompanyEvent(payload)
+        if (error) { skipped.push(`Row ${rowNum}: ${error.message}`); continue }
+        created++
+      }
+
+      if (!created) {
+        if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">${skipped.length ? Utils.escapeHtml(skipped[0]) : 'No valid rows found.'}</p>`
+        return
+      }
+
+      const msg = `Added ${created} event${created === 1 ? '' : 's'}`
+        + (skipped.length ? ` — ${skipped.length} row(s) skipped (${skipped.slice(0, 3).join('; ')}${skipped.length > 3 ? '…' : ''}).` : '.')
+      Utils.showToast(msg, skipped.length ? 'warning' : 'success')
+      if (resultEl) resultEl.innerHTML = ''
+      _loadSettingsTab()
+    } catch (err) {
+      console.error('[Company Events Upload]', err)
       if (resultEl) resultEl.innerHTML = `<p style="color:#EF4444;font-size:13px;">Error: ${Utils.escapeHtml(err.message)}</p>`
     }
   }
@@ -1952,6 +2251,104 @@ const LeaveTracker = (() => {
   /* ══════════════════════════════════════════════════════════
      TAB: SETTINGS
   ══════════════════════════════════════════════════════════ */
+
+  // One collapsible section: a chevron + title toggles `innerHtml`'s
+  // visibility; `headerExtraHtml` (year fields, upload/add buttons) sits in
+  // its own sibling element so clicking those never bubbles into the
+  // toggle. State lives in `_openSections`, keyed by `key`, so it survives
+  // a reload of the tab (e.g. after saving something in that section).
+  function _acc(key, title, headerExtraHtml, innerHtml, subtitleHtml) {
+    const open = !!_openSections[key]
+    return `
+      <div class="lt-settings-section section-card mb-4" data-acc-section="${key}">
+        <div class="section-card-header">
+          <div data-acc-toggle="${key}" style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
+            <svg data-acc-chevron="${key}" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;transition:transform .15s;transform:rotate(${open ? 90 : 0}deg);"><polyline points="9 18 15 12 9 6"/></svg>
+            <div>
+              <h3 style="margin:0;">${title}</h3>
+              ${subtitleHtml || ''}
+            </div>
+          </div>
+          ${headerExtraHtml ? `<div style="display:flex;align-items:center;gap:8px;">${headerExtraHtml}</div>` : ''}
+        </div>
+        <div data-acc-body="${key}" style="display:${open ? '' : 'none'};">
+          ${innerHtml}
+        </div>
+      </div>
+    `
+  }
+
+  function _bindAccordionToggles() {
+    document.querySelectorAll('[data-acc-toggle]').forEach(el => {
+      el.addEventListener('click', () => {
+        const key  = el.dataset.accToggle
+        const body = document.querySelector(`[data-acc-body="${key}"]`)
+        const chev = document.querySelector(`[data-acc-chevron="${key}"]`)
+        _openSections[key] = !_openSections[key]
+        if (body) body.style.display = _openSections[key] ? '' : 'none'
+        if (chev) chev.style.transform = `rotate(${_openSections[key] ? 90 : 0}deg)`
+      })
+    })
+  }
+
+  /* ── Shared bulk-upload helpers ───────────────────────────── */
+  async function _xlsxRowsFromFile(file) {
+    const data = await file.arrayBuffer()
+    const wb   = XLSX.read(data, { type: 'array', cellDates: true })
+    const ws   = wb.Sheets[wb.SheetNames[0]]
+    return XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
+      .filter(r => r.some(c => String(c).trim() !== ''))
+  }
+
+  function _findCol(header, keywords) {
+    for (const kw of keywords) {
+      const i = header.findIndex(h => h.includes(kw))
+      if (i >= 0) return i
+    }
+    return -1
+  }
+
+  function _parseBool(v, def = false) {
+    const s = String(v).trim().toLowerCase()
+    if (!s) return def
+    return ['y', 'yes', 'true', '1', 'active'].includes(s)
+  }
+
+  // Matches an Excel cell (name or email, case/whitespace-insensitive) to
+  // one of _employees. Email is checked first since it's unambiguous.
+  function _resolveEmployee(v) {
+    const s = String(v).trim().toLowerCase()
+    if (!s) return null
+    return _employees.find(e => (e.email || '').toLowerCase() === s)
+        || _employees.find(e => (e.name  || '').toLowerCase() === s)
+        || null
+  }
+
+  function _resolveLeaveType(v, allLeaveTypes) {
+    const s = String(v).trim().toLowerCase()
+    if (!s) return null
+    return allLeaveTypes.find(t => (t.name || '').toLowerCase() === s) || null
+  }
+
+  // Matches a department cell against the slugs actually in use (by slug or
+  // by its display label), since HR will type the label ("Creative"), not
+  // the slug ("creative").
+  function _resolveDeptSlug(v) {
+    const s = String(v).trim().toLowerCase()
+    if (!s) return null
+    const slugs = [...new Set(_employees.map(e => e.department).filter(Boolean))]
+    return slugs.find(slug => slug.toLowerCase() === s || Utils.getDeptLabel(slug).toLowerCase() === s) || null
+  }
+
+  const _MONTH_NAMES = ['january','february','march','april','may','june','july','august','september','october','november','december']
+  function _resolveMonth(v) {
+    const s = String(v).trim().toLowerCase()
+    const n = parseInt(s, 10)
+    if (n >= 1 && n <= 12) return n
+    const i = _MONTH_NAMES.findIndex(m => m.startsWith(s))
+    return i >= 0 ? i + 1 : null
+  }
+
   async function _loadSettingsTab() {
     const content = document.getElementById('lt-content')
     if (!content) return
@@ -1986,12 +2383,8 @@ const LeaveTracker = (() => {
     const curThreshold    = attSettings['attendance.late_threshold']     || '10:30'
     const curEffectiveFrom = attSettings['attendance.late_effective_from'] || ''
 
-    content.innerHTML = `
-      <!-- ── Attendance Settings ── -->
-      <div class="lt-settings-section section-card mb-4">
-        <div class="section-card-header">
-          <h3>Attendance Settings</h3>
-        </div>
+    content.innerHTML =
+      _acc('attendance', 'Attendance Settings', '', `
         <div class="section-card-body" style="padding:16px 20px;">
           <div style="display:flex;align-items:flex-start;gap:32px;flex-wrap:wrap;">
             <div>
@@ -2025,14 +2418,19 @@ const LeaveTracker = (() => {
             </div>
           </div>
         </div>
-      </div>
-
-      <!-- ── Leave Types ── -->
-      <div class="lt-settings-section section-card mb-4">
-        <div class="section-card-header">
-          <h3>Leave Types</h3>
-          <button class="btn btn--primary btn--sm" id="lt-add-type-btn">+ Add Type</button>
-        </div>
+      `)
+      +
+      _acc('types', 'Leave Types', `
+        <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
+          Upload Excel
+          <input type="file" id="lt-types-upload-input" accept=".xls,.xlsx" style="display:none;">
+        </label>
+        <button class="btn btn--primary btn--sm" id="lt-add-type-btn">+ Add Type</button>
+      `, `
+        <p class="text-muted" style="font-size:12px;margin:0;padding:10px 16px;border-bottom:1px solid var(--border);">
+          Bulk-create or update leave types from Excel: columns <b>Name</b>, and optionally <b>Active</b>, <b>Deductible</b>, <b>Unpaid</b>, <b>Annual Days</b>, <b>Accrual Frequency</b> (monthly/quarterly/half_yearly/yearly). Matched by name, so re-uploading updates existing types instead of duplicating.
+        </p>
+        <div id="lt-types-upload-result" style="padding:0 16px;"></div>
         <div class="section-card-body" style="padding:0;" id="lt-leave-types-body">
           ${_renderLeaveTypesTable(allLeaveTypes)}
         </div>
@@ -2046,30 +2444,31 @@ const LeaveTracker = (() => {
             <button class="btn btn--ghost btn--sm" id="lt-cancel-type-btn">Cancel</button>
           </div>
         </div>
-      </div>
-
-      <!-- ── Leave Policy (Auto-credit) ── -->
-      <div class="lt-settings-section section-card mb-4">
-        <div class="section-card-header" style="justify-content:space-between;align-items:center;">
-          <div>
-            <h3>Leave Policy — Auto-credit</h3>
-            <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
-              Set once a year. Credits full-time employees automatically on the 1st of the month.
-            </div>
-          </div>
-          <button class="btn btn--primary btn--sm" id="lt-policy-save-btn">Save Policy</button>
-        </div>
+      `)
+      +
+      _acc('policy', 'Leave Policy — Auto-credit', `
+        <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
+          Upload Excel
+          <input type="file" id="lt-policy-upload-input" accept=".xls,.xlsx" style="display:none;">
+        </label>
+        <button class="btn btn--primary btn--sm" id="lt-policy-save-btn">Save Policy</button>
+      `, `
         <div class="section-card-body" style="padding:0;">
           ${_renderLeavePolicyTable(allLeaveTypes)}
         </div>
-      </div>
-
-      <!-- ── WFH Quotas ── -->
-      <div class="lt-settings-section section-card mb-4">
-        <div class="section-card-header">
-          <h3>WFH Quotas</h3>
-          <button class="btn btn--primary btn--sm" id="lt-add-quota-btn">+ Add Quota</button>
-        </div>
+      `, `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">Set once a year. Credits full-time employees automatically on the 1st of the month. The Excel upload here is the same as Leave Types' — it edits the same records.</div>`)
+      +
+      _acc('quotas', 'WFH Quotas', `
+        <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
+          Upload Excel
+          <input type="file" id="lt-quotas-upload-input" accept=".xls,.xlsx" style="display:none;">
+        </label>
+        <button class="btn btn--primary btn--sm" id="lt-add-quota-btn">+ Add Quota</button>
+      `, `
+        <p class="text-muted" style="font-size:12px;margin:0;padding:10px 16px;border-bottom:1px solid var(--border);">
+          Bulk-set WFH quotas from Excel: columns <b>Scope</b> (Department/Individual), <b>Department</b> or <b>Employee</b> (name or email), <b>Month</b>, <b>Year</b>, <b>Max Days</b>.
+        </p>
+        <div id="lt-quotas-upload-result" style="padding:0 16px;"></div>
         <div style="padding:8px 16px;display:flex;align-items:center;gap:8px;font-size:13px;">
           <label class="form-label" style="margin:0;">Month:</label>
           <input class="form-input" type="month" id="lt-quota-month"
@@ -2114,23 +2513,18 @@ const LeaveTracker = (() => {
             <button class="btn btn--ghost btn--sm" id="lt-cancel-quota-btn">Cancel</button>
           </div>
         </div>
-      </div>
-
-      <!-- ── Holidays ── -->
-      <div class="lt-settings-section section-card mb-4">
-        <div class="section-card-header">
-          <h3>Holidays</h3>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <input class="form-input" type="number" id="lt-holidays-year"
-              value="${holYear}" min="2020" max="2099"
-              style="width:80px;text-align:center;" />
-            <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
-              Upload Excel
-              <input type="file" id="lt-holidays-upload-input" accept=".xls,.xlsx" style="display:none;">
-            </label>
-            <button class="btn btn--primary btn--sm" id="lt-add-holiday-btn">+ Add Holiday</button>
-          </div>
-        </div>
+      `)
+      +
+      _acc('holidays', 'Holidays', `
+        <input class="form-input" type="number" id="lt-holidays-year"
+          value="${holYear}" min="2020" max="2099"
+          style="width:80px;text-align:center;" />
+        <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
+          Upload Excel
+          <input type="file" id="lt-holidays-upload-input" accept=".xls,.xlsx" style="display:none;">
+        </label>
+        <button class="btn btn--primary btn--sm" id="lt-add-holiday-btn">+ Add Holiday</button>
+      `, `
         <p class="text-muted" style="font-size:12px;margin:0;padding:10px 16px;border-bottom:1px solid var(--border);">
           Bulk-import a year's holiday calendar from Excel: two columns, <b>Date</b> and <b>Name</b>, one holiday per row. Re-uploading updates a holiday already on that date instead of duplicating it.
         </p>
@@ -2152,19 +2546,22 @@ const LeaveTracker = (() => {
             <button class="btn btn--ghost btn--sm" id="lt-cancel-holiday-btn">Cancel</button>
           </div>
         </div>
-      </div>
-
-      <!-- ── Leave Credits ── -->
-      <div class="lt-settings-section section-card mb-4">
-        <div class="section-card-header">
-          <h3>Leave Allocations</h3>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <input class="form-input" type="number" id="lt-credits-year"
-              value="${curYear}" min="2020" max="2099"
-              style="width:80px;text-align:center;" />
-            <button class="btn btn--primary btn--sm" id="lt-add-credit-btn">+ Add Allocation</button>
-          </div>
-        </div>
+      `)
+      +
+      _acc('credits', 'Leave Allocations', `
+        <input class="form-input" type="number" id="lt-credits-year"
+          value="${curYear}" min="2020" max="2099"
+          style="width:80px;text-align:center;" />
+        <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
+          Upload Excel
+          <input type="file" id="lt-credits-upload-input" accept=".xls,.xlsx" style="display:none;">
+        </label>
+        <button class="btn btn--primary btn--sm" id="lt-add-credit-btn">+ Add Allocation</button>
+      `, `
+        <p class="text-muted" style="font-size:12px;margin:0;padding:10px 16px;border-bottom:1px solid var(--border);">
+          Bulk-credit annual leave from Excel: columns <b>Employee</b> (name or email), <b>Leave Type</b>, <b>Days</b>, <b>Year</b>, and optionally <b>Notes</b>. Matched by employee + leave type + year, so re-uploading updates an existing allocation instead of adding a duplicate.
+        </p>
+        <div id="lt-credits-upload-result" style="padding:0 16px;"></div>
         <div class="section-card-body" style="padding:0;" id="lt-credits-body">
           ${_renderCreditsTable(allCredits, allLeaveTypes)}
         </div>
@@ -2207,22 +2604,22 @@ const LeaveTracker = (() => {
             <button class="btn btn--ghost btn--sm" id="lt-cancel-credit-btn">Cancel</button>
           </div>
         </div>
-      </div>
-
-      <!-- ── Company Events ── -->
-      <div class="lt-settings-section section-card">
-        <div class="section-card-header">
-          <h3>Company Events</h3>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <input class="form-input" type="number" id="lt-events-year"
-              value="${evtYear}" min="2020" max="2099"
-              style="width:80px;text-align:center;" />
-            <button class="btn btn--primary btn--sm" id="lt-add-event-btn">+ Add Event</button>
-          </div>
-        </div>
+      `)
+      +
+      _acc('events', 'Company Events', `
+        <input class="form-input" type="number" id="lt-events-year"
+          value="${evtYear}" min="2020" max="2099"
+          style="width:80px;text-align:center;" />
+        <label class="btn btn--ghost btn--sm" style="cursor:pointer;">
+          Upload Excel
+          <input type="file" id="lt-events-upload-input" accept=".xls,.xlsx" style="display:none;">
+        </label>
+        <button class="btn btn--primary btn--sm" id="lt-add-event-btn">+ Add Event</button>
+      `, `
         <p class="text-muted" style="font-size:12px;margin:0;padding:10px 16px;border-bottom:1px solid var(--border);">
-          The next upcoming event (within 7 days) appears as a banner on everyone's Home page, so write the title and description for the whole team.
+          The next upcoming event (within 7 days) appears as a banner on everyone's Home page, so write the title and description for the whole team. Bulk-import from Excel: columns <b>Title</b>, <b>Start Date</b>, and optionally <b>End Date</b>, <b>Duration</b> (full_day/first_half/second_half/specific_time), <b>Start Time</b>, <b>End Time</b>, <b>Location</b>, <b>Description</b>. Bulk-imported events never send the Home-page email notification.
         </p>
+        <div id="lt-events-upload-result" style="padding:0 16px;"></div>
         <div class="section-card-body" style="padding:0;" id="lt-events-body">
           ${_renderEventsTable(allEvents)}
         </div>
@@ -2273,8 +2670,7 @@ const LeaveTracker = (() => {
             <button class="btn btn--ghost btn--sm" id="lt-cancel-event-btn">Cancel</button>
           </div>
         </div>
-      </div>
-    `
+      `)
 
     _bindSettingsActions(allLeaveTypes, allQuotas, allHolidays, allEvents, allCredits, curMonth, curYear)
   }
@@ -2546,6 +2942,39 @@ const LeaveTracker = (() => {
 
   /* ── Settings event binding ───────────────────────────── */
   function _bindSettingsActions(allLeaveTypes, allQuotas, allHolidays, allEvents, allCredits, curMonth, curYear) {
+
+    _bindAccordionToggles()
+
+    document.getElementById('lt-types-upload-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files[0]
+      if (!file) return
+      await _processLeaveTypesUpload(file, 'lt-types-upload-result')
+      e.target.value = ''
+    })
+    document.getElementById('lt-policy-upload-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files[0]
+      if (!file) return
+      await _processLeaveTypesUpload(file, 'lt-policy-upload-result')
+      e.target.value = ''
+    })
+    document.getElementById('lt-quotas-upload-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files[0]
+      if (!file) return
+      await _processWfhQuotasUpload(file)
+      e.target.value = ''
+    })
+    document.getElementById('lt-credits-upload-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files[0]
+      if (!file) return
+      await _processLeaveCreditsUpload(file)
+      e.target.value = ''
+    })
+    document.getElementById('lt-events-upload-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files[0]
+      if (!file) return
+      await _processCompanyEventsUpload(file)
+      e.target.value = ''
+    })
 
     /* ── Leave Policy (Auto-credit) ── */
     document.getElementById('lt-policy-save-btn')?.addEventListener('click', async () => {

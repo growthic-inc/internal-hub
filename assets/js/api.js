@@ -1414,6 +1414,13 @@ const API = (() => {
     return supabase.from('leave_types').insert(data).select().single()
   }
 
+  // Bulk Excel import: `name` is unique on the table, so this upserts on it —
+  // re-uploading a corrected sheet updates a type already on that name
+  // instead of erroring or duplicating.
+  async function bulkUpsertLeaveTypes(rows) {
+    return supabase.from('leave_types').upsert(rows, { onConflict: 'name' }).select()
+  }
+
   async function updateLeaveType(id, data) {
     return supabase.from('leave_types').update(data).eq('id', id)
   }
@@ -2290,7 +2297,7 @@ const API = (() => {
     createDepartmentRpc, renameDepartmentRpc,
     getEmployeesFull, getEmployeesFullWithBank, updateEmployeeFull, acknowledgePolicy, getEmployeeKyc, getEmployeeAuditLog, getReportGenLog,
     getOrgChart,
-    getLeaveTypes, createLeaveType, updateLeaveType, deleteLeaveType,
+    getLeaveTypes, createLeaveType, bulkUpsertLeaveTypes, updateLeaveType, deleteLeaveType,
     getExpenseTypes, createExpenseType, updateExpenseType, deleteExpenseType,
     getLeaveCredits, getAllLeaveCredits, addLeaveCredit, deleteLeaveCredit,
     getMyLeaveRequests, getPendingLeaveApprovals, getHRLeaveQueue, getAllLeaveRequests, getLeaveForEmployeesInRange,
