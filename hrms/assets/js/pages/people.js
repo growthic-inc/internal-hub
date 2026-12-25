@@ -1028,7 +1028,11 @@ const People = (() => {
      DEACTIVATE / REACTIVATE
   ══════════════════════════════════════════════════════════ */
   function _deactivateEmployee(empId, empName) {
-    const directReports = _employees.filter(e => e.manager_id === empId)
+    // Only ACTIVE direct reports are a live dependency — someone who already
+    // left under this manager is a historical fact, not something to reassign.
+    // (The database enforces this same rule independently via
+    // trg_guard_manager_deactivation, so this check is just the fast-path UX.)
+    const directReports = _employees.filter(e => e.manager_id === empId && e.status === 'active')
     if (directReports.length > 0) {
       Utils.showToast(
         `Please reassign ${directReports.length} direct report(s) before deactivating.`,
@@ -1068,7 +1072,11 @@ const People = (() => {
         .eq('id', empId)
 
       if (empErr) {
-        Utils.showToast('Failed to deactivate employee.', 'error')
+        // trg_guard_manager_deactivation raises a plain, readable message —
+        // show it as-is instead of a generic failure (e.g. if this ran
+        // against a stale _employees snapshot that missed a just-added report).
+        const dbMessage = empErr.message?.startsWith('Cannot deactivate') ? empErr.message : null
+        Utils.showToast(dbMessage || 'Failed to deactivate employee.', 'error')
         btn.disabled    = false
         btn.textContent = 'Deactivate'
         return
