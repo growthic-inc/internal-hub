@@ -465,10 +465,53 @@ const ClientDashboard = (() => {
      already computed, so the report can never show a different
      number than what's on screen.
   ── ────────────────────────────────────────────────────────── */
-  async function _exportReport() {
+  /* ── Fetch Report: narrative-slides modal ─────────────────
+     Executive Summary / What Worked / What Didn't Work / What Now used to
+     be typed into the Slides deck by hand after fetching, from a separate
+     Excel the team filled out. This collects them right here instead, so
+     the generated deck already has them. Entered fresh each time (not
+     saved) — intentionally, so last month's text is never silently reused. */
+  function _exportReport() {
     if (_reportBusy) return
     if (!_currentClient) { Utils.showToast('Select a client first.', 'error'); return }
 
+    Utils.openModal(`
+      <div class="modal-header"><h3 class="modal-title">Report Summary</h3><button class="modal-close" onclick="Utils.closeModal()"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button></div>
+      <div class="modal-body">
+        <p class="text-muted" style="font-size:13px;margin:0 0 14px;">These fill the matching slides in the generated deck directly — nothing to paste in afterward. Leave any of them blank to leave that slide's placeholder text as-is.</p>
+        <div class="form-group">
+          <label class="form-label">Executive Summary</label>
+          <textarea class="form-input" id="rn-exec-summary" rows="3" placeholder="e.g. Overall a strong month for the page, driven by..."></textarea>
+        </div>
+        <div class="form-group">
+          <label class="form-label">What Worked</label>
+          <textarea class="form-input" id="rn-what-worked" rows="3" placeholder="e.g. Carousel posts on industry trends outperformed..."></textarea>
+        </div>
+        <div class="form-group">
+          <label class="form-label">What Didn't Work</label>
+          <textarea class="form-input" id="rn-what-not-worked" rows="3" placeholder="e.g. Reels saw lower engagement than usual because..."></textarea>
+        </div>
+        <div class="form-group">
+          <label class="form-label">What Now</label>
+          <textarea class="form-input" id="rn-what-now" rows="3" placeholder="e.g. Next month we'll focus on..."></textarea>
+        </div>
+      </div>
+      <div class="modal-footer"><button class="btn btn-ghost" onclick="Utils.closeModal()">Cancel</button><button class="btn btn-primary" id="rn-submit-btn">Generate Report</button></div>
+    `)
+
+    document.getElementById('rn-submit-btn')?.addEventListener('click', () => {
+      const narrative = {
+        EXEC_SUMMARY:    document.getElementById('rn-exec-summary')?.value.trim()    || '',
+        WHAT_WORKED:     document.getElementById('rn-what-worked')?.value.trim()     || '',
+        WHAT_DIDNT_WORK: document.getElementById('rn-what-not-worked')?.value.trim() || '',
+        WHAT_NOW:        document.getElementById('rn-what-now')?.value.trim()        || '',
+      }
+      Utils.closeModal()
+      _doExportReport(narrative)
+    })
+  }
+
+  async function _doExportReport(narrative) {
     const btn = document.getElementById('db-fetch-report-btn')
     _reportBusy = true
     if (btn) { btn.disabled = true; btn.textContent = 'Fetching…' }
@@ -845,7 +888,7 @@ const ClientDashboard = (() => {
         },
         body: JSON.stringify({
           client_id: _currentClient.id,
-          month, year, tokens, links,
+          month, year, tokens, links, narrative,
           report_type: _currentPlatform === 'Instagram' ? 'instagram' : _isPersonalProfile ? 'personal' : 'company',
           chart_images: chartImages,
           ...(sorted[0]?.post_url ? { top_post_url: sorted[0].post_url } : {}),
