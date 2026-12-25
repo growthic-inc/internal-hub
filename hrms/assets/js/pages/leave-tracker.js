@@ -887,8 +887,11 @@ const LeaveTracker = (() => {
       API.getAllWfhRequests({ status: 'approved' }),
     ])
 
-    const allLeaves = allLeaveRes.data || []
-    const allWfh    = allWfhRes.data   || []
+    // A leave/WFH request is a historical record and stays correct even
+    // after someone leaves — but "today"/"this week" is a live claim about
+    // who's currently on the team, so a deactivated employee drops out here.
+    const allLeaves = (allLeaveRes.data || []).filter(r => r.employee?.status !== 'inactive')
+    const allWfh    = (allWfhRes.data   || []).filter(r => r.employee?.status !== 'inactive')
 
     // Who is on leave today
     const onLeaveToday = allLeaves.filter(r =>
