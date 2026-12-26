@@ -1293,11 +1293,15 @@ const API = (() => {
   }
 
   async function getWhoIsOutToday() {
+    // !inner + the embedded .eq below drops rows whose employee has since
+    // been deactivated — a leave request is a historical record, but "out
+    // today" is a live claim about someone currently on the team.
     const today = Utils.todayIST()
     return supabase
       .from('leave_requests')
-      .select('employees!employee_id(id, name, profile_image_url, designation, department)')
+      .select('employees!employee_id!inner(id, name, profile_image_url, designation, department)')
       .eq('status', 'approved')
+      .eq('employees.status', 'active')
       .lte('start_date', today)
       .gte('end_date', today)
   }
@@ -1306,8 +1310,9 @@ const API = (() => {
     const today = Utils.todayIST()
     return supabase
       .from('wfh_requests')
-      .select('employees!employee_id(id, name, profile_image_url, designation, department)')
+      .select('employees!employee_id!inner(id, name, profile_image_url, designation, department)')
       .eq('status', 'approved')
+      .eq('employees.status', 'active')
       .lte('start_date', today)
       .gte('end_date', today)
   }
@@ -1538,7 +1543,7 @@ const API = (() => {
   async function getAllLeaveRequests(filters = {}) {
     let q = supabase
       .from('leave_requests')
-      .select('*, leave_types(name), employee:employees!employee_id(id, name, department, designation, profile_image_url), approver:employees!approver_id(name)')
+      .select('*, leave_types(name), employee:employees!employee_id(id, name, department, designation, profile_image_url, status), approver:employees!approver_id(name)')
       .order('created_at', { ascending: false })
     if (filters.status) q = q.eq('status', filters.status)
     if (filters.employeeId) q = q.eq('employee_id', filters.employeeId)
@@ -1655,7 +1660,7 @@ const API = (() => {
   async function getAllWfhRequests(filters = {}) {
     let q = supabase
       .from('wfh_requests')
-      .select('*, employee:employees!employee_id(id, name, department, designation, profile_image_url), approver:employees!approver_id(name)')
+      .select('*, employee:employees!employee_id(id, name, department, designation, profile_image_url, status), approver:employees!approver_id(name)')
       .order('created_at', { ascending: false })
     if (filters.status) q = q.eq('status', filters.status)
     return q
